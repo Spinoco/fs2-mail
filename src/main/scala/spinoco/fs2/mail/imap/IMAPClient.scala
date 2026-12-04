@@ -2,7 +2,7 @@ package spinoco.fs2.mail.imap
 
 import cats.Applicative
 import cats.effect.std.Semaphore
-import cats.effect.{Async, Concurrent, Ref, Sync, Temporal}
+import cats.effect.{Async, Concurrent, Ref, Resource, Sync, Temporal}
 import cats.syntax.all._
 import fs2.io.net.Socket
 import fs2.{Chunk, _}
@@ -149,9 +149,11 @@ object IMAPClient {
     * Creates imap client.
     *
     * Every read from and write to the server is guarded by a timeout. When the timeout is exceeded, the operation
-    * fails with [[java.nio.channels.InterruptedByTimeoutException]] and the client should not be used anymore.
-    * Note that without these timeouts a server that stops responding in the middle of a response would block the
-    * client forever, as the remainder of a response is drained in an uncancelable finalizer.
+    * fails with [[java.nio.channels.InterruptedByTimeoutException]].
+    *
+    * The client becomes unusable once a read from or a write to the server fails, or once a command is interrupted
+    * before its response was fully read, as the client can no longer tell which response belongs to which command.
+    * All following commands then fail immediately and a new client has to be created.
     *
     * @param socket           Socket (TCP) to use. This may be either TCP or TLS/TCP socket.
     * @param maxReadBytes     Read that much bytes in single chunk from the IMAPv4 server via supplied socket
@@ -172,9 +174,12 @@ object IMAPClient {
 
     Stream.eval(Ref.of[F, Long](0L)) flatMap { idxRef =>
     Stream.eval(Semaphore[F](0)) flatMap { requestSemaphore =>
+    Stream.eval(Ref.of[F, Boolean](false)) flatMap { unusableRef =>
+
+      def markUnusable: PartialFunction[Throwable, F[Unit]] = { case _ => unusableRef.set(true) }
 
       def readIncoming: Stream[F, IMAPData] = {
-        Stream.repeatEval(withTimeout(socket.read(maxReadBytes), readTimeout))
+        Stream.repeatEval(withTimeout(socket.read(maxReadBytes), readTimeout).onError(markUnusable))
         .unNoneTerminate
         .unchunks
         .through(lines)
@@ -184,9 +189,9 @@ object IMAPClient {
         readIncoming through concatLines takeWhile { ! _.startsWith("* OK") } onFinalize requestSemaphore.release
 
       def send(line: String): F[Unit] =
-        withTimeout(socket.write(Chunk.array(line.getBytes)), sendTimeout)
+        withTimeout(socket.write(Chunk.array(line.getBytes)), sendTimeout).onError(markUnusable)
 
-      val request = requestCmd(idxRef, requestSemaphore, readIncoming, send) _
+      val request = requestCmd(idxRef, requestSemaphore, unusableRef, readIncoming, send) _
 
       val client = {
         new IMAPClient[F] {
@@ -251,7 +256,7 @@ object IMAPClient {
 
       Stream.emit(client) merge handshakeInitial.drain
 
-    }}
+    }}}
   }
 
 
@@ -259,6 +264,9 @@ object IMAPClient {
   object impl {
 
     type RequestResult[F[_]] = Stream[F, Either[String, Stream[F, IMAPData]]]
+
+    /** Failure of every command once the connection can no longer be used. */
+    val UnusableConnection: String = "* BAD Connection is no longer usable after a failed or interrupted command"
 
     /**
       * Fails the supplied action with [[InterruptedByTimeoutException]] when it does not complete within `timeout`.
@@ -306,6 +314,10 @@ object IMAPClient {
       *                           allows for multiple concurrent commands in certain scenarios, this client strictly enforces sequential
       *                           command execution.
       *
+      * @param unusableRef        Set when the connection can no longer be used, as it is not known where the response
+      *                           to the next command would start. Once set, every command fails immediately. This
+      *                           command sets it when it is cancelled before its response was fully read.
+      *
       * @param fromServer         A stream of responses (lines) fromserver immedaitelly following the command executed.
       *
       * @param toServer           Will send one line to server
@@ -317,28 +329,30 @@ object IMAPClient {
     def requestCmd[F[_]: Concurrent](
       idxRef: Ref[F, Long]
       , requestSemaphore: Semaphore[F]
+      , unusableRef: Ref[F, Boolean]
       , fromServer: Stream[F, IMAPData]
       , toServer: String => F[Unit]
     )(cmd: IMAPCommand): RequestResult[F] = {
       // note that this implementation releases lock once the whole stream terminates
       // as such the user must finish consuming this stream before next command is requested.
       // this is internal to library, users using this as `F` and only in case of body this produces Stream[F, Byte]
-      Stream.eval(requestSemaphore.acquire) >>
-      Stream.eval(idxRef.modify{ idx =>
+      // the permit is held until the whole stream terminates, including when sending the command fails.
+      Stream.resource(requestSemaphore.permit) >>
+      Stream.eval(unusableRef.get) flatMap { unusable =>
+      if (unusable) Stream.emit(Left(UnusableConnection))
+      else Stream.eval(idxRef.modify{ idx =>
         val next = idx + 1
         next -> next
       }.map(java.lang.Long.toHexString)) flatMap { tag =>
 
         val commandLine = s"$tag ${cmd.asIMAPv4}\r\n"
 
-        def unlock = Pull.eval(requestSemaphore.release)
-
         Stream.exec(toServer(commandLine)) ++
           fromServer.through(spinoco.fs2.mail.internal.takeThroughDrain[F, IMAPData] {
             case IMAPText(l) => ! l.startsWith(tag)
             case _  => true
           }).pull.uncons1.flatMap {
-            case None => unlock >> Pull.output1(Left("* BAD Connection with server terminated")) >> Pull.done
+            case None => Pull.output1(Left("* BAD Connection with server terminated")) >> Pull.done
             case Some((IMAPText(resp), tail)) =>
               if (resp.startsWith(tag)) {
                 // thisresolves corner case when server immediatelly responds with OK or failure
@@ -364,8 +378,12 @@ object IMAPClient {
               Pull.raiseError(new Throwable("Invalid client state initial response not received"))
 
           }.stream
-          .onFinalize(requestSemaphore.release)
-      }
+          .onFinalizeCase {
+            // Interrupted before the response was read whole, the rest of the response is left unread.
+            case Resource.ExitCase.Canceled => unusableRef.set(true)
+            case _ => Applicative[F].unit
+          }
+      }}
     }
 
 
