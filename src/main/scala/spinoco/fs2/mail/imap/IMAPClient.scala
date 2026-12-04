@@ -2,7 +2,7 @@ package spinoco.fs2.mail.imap
 
 import cats.Applicative
 import cats.effect.std.Semaphore
-import cats.effect.{Async, Concurrent, Ref, Sync}
+import cats.effect.{Async, Concurrent, Ref, Sync, Temporal}
 import cats.syntax.all._
 import fs2.io.net.Socket
 import fs2.{Chunk, _}
@@ -16,8 +16,10 @@ import spinoco.protocol.mail.EmailHeader
 import spinoco.protocol.mail.header.codec.EmailHeaderCodec
 import spinoco.protocol.mail.imap.codec.IMAPBodyPartCodec
 
+import java.nio.channels.InterruptedByTimeoutException
 import java.nio.charset.{Charset, StandardCharsets}
 import scala.collection.immutable.NumericRange
+import scala.concurrent.duration._
 import scala.util.matching.Regex
 import scala.util.{Failure, Success, Try}
 
@@ -146,15 +148,25 @@ object IMAPClient {
   /**
     * Creates imap client.
     *
+    * Every read from and write to the server is guarded by a timeout. When the timeout is exceeded, the operation
+    * fails with [[java.nio.channels.InterruptedByTimeoutException]] and the client should not be used anymore.
+    * Note that without these timeouts a server that stops responding in the middle of a response would block the
+    * client forever, as the remainder of a response is drained in an uncancelable finalizer.
+    *
     * @param socket           Socket (TCP) to use. This may be either TCP or TLS/TCP socket.
     * @param maxReadBytes     Read that much bytes in single chunk from the IMAPv4 server via supplied socket
     * @param bufferLines      Read that much lines of IMAP protocol before requiring client to consume content to read more.
+    * @param emailHeaderCodec Codec used to decode headers of the fetched emails.
+    * @param sendTimeout      Maximum time a single write of a command to the server may take.
+    * @param readTimeout      Maximum time to wait for a single read of data from the server.
     */
   def mk[F[_]: Async](
     socket: Socket[F]
     , maxReadBytes: Int = 32*1024
     , bufferLines: Int = 64
     , emailHeaderCodec: Codec[EmailHeader] = EmailHeaderCodec.codec(100 * 1024) // 100K max header size
+    , sendTimeout: FiniteDuration = 1.minute
+    , readTimeout: FiniteDuration = 1.minute
   ): Stream[F, IMAPClient[F]] = {
     import impl._
 
@@ -162,14 +174,17 @@ object IMAPClient {
     Stream.eval(Semaphore[F](0)) flatMap { requestSemaphore =>
 
       def readIncoming: Stream[F, IMAPData] = {
-        socket.reads through lines
+        Stream.repeatEval(withTimeout(socket.read(maxReadBytes), readTimeout))
+        .unNoneTerminate
+        .unchunks
+        .through(lines)
       }
 
       val handshakeInitial =
         readIncoming through concatLines takeWhile { ! _.startsWith("* OK") } onFinalize requestSemaphore.release
 
       def send(line: String): F[Unit] =
-        socket.write(Chunk.array(line.getBytes))
+        withTimeout(socket.write(Chunk.array(line.getBytes)), sendTimeout)
 
       val request = requestCmd(idxRef, requestSemaphore, readIncoming, send) _
 
@@ -244,6 +259,17 @@ object IMAPClient {
   object impl {
 
     type RequestResult[F[_]] = Stream[F, Either[String, Stream[F, IMAPData]]]
+
+    /**
+      * Fails the supplied action with [[InterruptedByTimeoutException]] when it does not complete within `timeout`.
+      * The action is cancelled when the timeout is exceeded.
+      *
+      * @param fa       Action to guard.
+      * @param timeout  Maximum time the action may take.
+      */
+    def withTimeout[F[_]: Temporal, A](fa: F[A], timeout: FiniteDuration): F[A] = {
+      Temporal[F].timeoutTo(fa, timeout, Temporal[F].raiseError[A](new InterruptedByTimeoutException))
+    }
 
     /**
       * Helps to abstract over the results received from IMAP protocol.
