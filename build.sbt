@@ -72,7 +72,12 @@ lazy val scaladocSettings = Seq(
 
 lazy val publishingSettings = Seq(
   sonatypeCredentialHost := sonatypeCentralHost,
-  publishTo := sonatypePublishToBundle.value,
+  // sbt-sonatype has no snapshot repository for Sonatype Central, which leaves publishTo empty for snapshot versions and
+  // fails sbt release before it sets the release version.
+  publishTo := {
+    if (isSnapshot.value) Some("central-snapshots" at "https://central.sonatype.com/repository/maven-snapshots/")
+    else sonatypePublishToBundle.value
+  },
   versionScheme := Some("early-semver"),
   organization := "com.spinoco",
   homepage := Some(url("https://github.com/spinoco/fs2-mail")),
