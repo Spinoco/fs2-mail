@@ -1,3 +1,4 @@
+import ReleaseTransformations._
 import xerial.sbt.Sonatype.sonatypeCentralHost
 
 val ReleaseTag = """^release/([\d\.]+a?)$""".r
@@ -95,7 +96,22 @@ lazy val publishingSettings = Seq(
 
 lazy val releaseSettings = Seq(
   releaseCrossBuild := true,
-  releasePublishArtifactsAction := PgpKeys.publishSigned.value
+  releasePublishArtifactsAction := PgpKeys.publishSigned.value,
+  // default sbt-release process, with the signed bundle uploaded to Sonatype Central right after it is published
+  releaseProcess := Seq[ReleaseStep](
+    checkSnapshotDependencies,
+    inquireVersions,
+    runClean,
+    runTest,
+    setReleaseVersion,
+    commitReleaseVersion,
+    tagRelease,
+    publishArtifacts,
+    releaseStepCommand("sonatypeBundleRelease"),
+    setNextVersion,
+    commitNextVersion,
+    pushChanges
+  )
 )
 
 lazy val `fs2-mail`=
