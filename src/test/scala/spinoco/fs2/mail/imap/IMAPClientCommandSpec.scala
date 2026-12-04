@@ -27,16 +27,17 @@ object IMAPClientCommandSpec extends Properties("IMAPClient.request") {
       (Ref.of[IO, Long](1L).flatMap { idxRef =>
       Ref.of[IO, Boolean](false).flatMap{ drainedRef =>
       Semaphore[IO](1).flatMap{ gate =>
+      Ref.of[IO, Boolean](false).flatMap{ unusableRef =>
 
         val tagged = createTagged(gate.available.map(_ == 0).map(!_), 3, drainedRef.set(true))
 
-        IMAPClient.impl.requestCmd[IO](idxRef, gate, tagged, _ => IO.unit)(IMAPCommand.Logout).flatMap{
+        IMAPClient.impl.requestCmd[IO](idxRef, gate, unusableRef, tagged, _ => IO.unit)(IMAPCommand.Logout).flatMap{
           case Left(_) => Stream.empty
           case Right(next) => next
         }.take(2).compile.toVector.flatMap { result =>
           drainedRef.get.map(_ -> result)
         }
-      }}}).unsafeRunSync()
+      }}}}).unsafeRunSync()
     }
 
       (result ?= Vector(IMAPText("* 3"), IMAPText("* 2"))) && (drained ?= true)
